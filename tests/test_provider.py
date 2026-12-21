@@ -133,6 +133,18 @@ def _make_provider(cls, values: dict[str, str | list[str]]):  # type: ignore[no-
     return inst
 
 
+@pytest.fixture(autouse=True)
+def _passthrough_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let stream tests see the fetched bytes without running ffmpeg."""
+    import provider.provider as provider_module  # noqa: PLC0415
+
+    async def _ffmpeg(**kwargs: Any) -> Any:
+        async for chunk in kwargs["audio_input"]:
+            yield chunk
+
+    monkeypatch.setattr(provider_module, "get_ffmpeg_stream", _ffmpeg)
+
+
 def _mass_stub(**values: object) -> types.SimpleNamespace:
     """Return a mass double that preserves tracked-task behavior."""
 
@@ -416,12 +428,12 @@ def test_get_player_audio_sources_returns_only_the_bound_source(provider_cls) ->
     assert unknown_sources == []
 
 
-def test_get_audio_sources_use_unknown_content_type(provider_cls) -> None:  # type: ignore[no-untyped-def]
+def test_get_audio_sources_declare_the_streamed_format(provider_cls) -> None:  # type: ignore[no-untyped-def]
     """
-    AudioSource mappings must let ffmpeg probe the incoming codec.
+    AudioSource mappings declare what the provider yields, not what the sender pushes.
 
-    Upstream DLNA senders push FLAC/MP3/AAC/PCM etc.; declaring a concrete
-    PCM format would cause ffmpeg to misread compressed bytes as raw PCM.
+    MA keeps the codec it detects and forces that decoder later, so the format has to
+    be the same for every stream of a source.
     """
     prov = _make_contract_provider(
         provider_cls,
@@ -432,8 +444,8 @@ def test_get_audio_sources_use_unknown_content_type(provider_cls) -> None:  # ty
 
     assert source.owner_player_id is None
     mapping = next(iter(source.provider_mappings))
-    assert mapping.audio_format.content_type == ContentType.UNKNOWN
-    assert mapping.audio_format.codec_type == ContentType.UNKNOWN
+    assert mapping.audio_format.content_type == ContentType.FLAC
+    assert mapping.audio_format.codec_type == ContentType.FLAC
 
 
 def test_get_stream_details_returns_custom_stream(provider_cls) -> None:  # type: ignore[no-untyped-def]
@@ -455,8 +467,8 @@ def test_get_stream_details_returns_custom_stream(provider_cls) -> None:  # type
     assert sd.item_id == "player_kitchen"
     assert sd.media_type == MediaType.AUDIO_SOURCE
     assert sd.stream_type == StreamType.CUSTOM
-    assert sd.audio_format.content_type == ContentType.UNKNOWN
-    assert sd.audio_format.codec_type == ContentType.UNKNOWN
+    assert sd.audio_format.content_type == ContentType.FLAC
+    assert sd.audio_format.codec_type == ContentType.FLAC
     assert sd.decoded_audio_format is None
 
 
@@ -922,10 +934,10 @@ async def test_unsupported_source_control_is_refused() -> None:
 
 
 @pytest.mark.parametrize("position", [0, 30])
-async def test_audio_stream_is_trimmed_only_when_resuming(
+async def test_audio_stream_is_flac_and_trimmed_only_when_resuming(
     position: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A resumed stream goes through ffmpeg with a trim filter; a fresh one does not."""
+    """Every stream is re-encoded to FLAC, so the decoder MA remembers stays right."""
     import provider.provider as provider_module  # noqa: PLC0415
 
     prov, inst, _calls = _holding_provider()
@@ -937,6 +949,8 @@ async def test_audio_stream_is_trimmed_only_when_resuming(
 
     async def _ffmpeg(**kwargs: Any) -> Any:
         seeks.append(kwargs["filter_params"])
+        assert kwargs["output_format"].content_type == ContentType.FLAC
+        assert kwargs["input_format"].content_type == ContentType.UNKNOWN
         async for chunk in kwargs["audio_input"]:
             yield chunk
 
@@ -947,7 +961,7 @@ async def test_audio_stream_is_trimmed_only_when_resuming(
     chunks = [chunk async for chunk in prov.get_audio_stream(cast("Any", details))]
 
     assert chunks == [b"source"]
-    assert seeks == ([["atrim=start=30", "asetpts=PTS-STARTPTS"]] if position else [])
+    assert seeks == [["atrim=start=30", "asetpts=PTS-STARTPTS"] if position else []]
 
 
 def test_on_play_is_idempotent_while_already_playing(provider_cls) -> None:  # type: ignore[no-untyped-def]

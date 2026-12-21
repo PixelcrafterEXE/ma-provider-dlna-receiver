@@ -287,7 +287,7 @@ class DLNAReceiverProvider(PluginProvider):
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=self._probe_audio_format(),
+            audio_format=self._stream_audio_format(),
             media_type=MediaType.AUDIO_SOURCE,
             stream_type=StreamType.CUSTOM,
             stream_metadata=inst.stream_metadata,
@@ -301,25 +301,27 @@ class DLNAReceiverProvider(PluginProvider):
         """
         Yield the audio for an active DLNA stream.
 
-        After a held pause the audio starts at the paused position: ffmpeg trims off
-        what lies before it and passes the rest on as FLAC. The trim counts decoded
-        samples, as an input seek is unreliable on a piped Ogg stream.
+        The sender's audio is passed on as FLAC. After a held pause ffmpeg trims off
+        what lies before the paused position; the trim counts decoded samples, as an
+        input seek is unreliable on a piped Ogg stream.
 
         :param streamdetails: The StreamDetails previously returned by get_stream_details.
         :param seek_position: Ignored, the source is not seekable from MA.
         """
         inst = self._instances.get(streamdetails.item_id)
-        source = self._fetch_audio_stream(streamdetails, seek_position)
-        async with contextlib.aclosing(source):
-            if inst is None or not inst.resume_position:
-                async for chunk in source:
-                    yield chunk
-                return
+        position = inst.resume_position if inst else 0
+        trim = [f"atrim=start={position}", "asetpts=PTS-STARTPTS"] if position else []
+        async with contextlib.aclosing(
+            self._fetch_audio_stream(streamdetails, seek_position)
+        ) as src:
             async for chunk in get_ffmpeg_stream(
-                audio_input=source,
-                input_format=self._probe_audio_format(),
-                output_format=AudioFormat(content_type=ContentType.FLAC),
-                filter_params=[f"atrim=start={inst.resume_position}", "asetpts=PTS-STARTPTS"],
+                audio_input=src,
+                # the sender may push any compressed format: let ffmpeg probe it
+                input_format=AudioFormat(
+                    content_type=ContentType.UNKNOWN, codec_type=ContentType.UNKNOWN
+                ),
+                output_format=self._stream_audio_format(),
+                filter_params=trim,
             ):
                 yield chunk
 
@@ -533,15 +535,11 @@ class DLNAReceiverProvider(PluginProvider):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _probe_audio_format() -> AudioFormat:
-        # Upstream DLNA senders push arbitrary compressed formats
-        # (FLAC/MP3/AAC/WAV/etc). Declare content_type/codec as UNKNOWN
-        # so MA's ffmpeg input pipeline probes the actual codec from
-        # stdin instead of misinterpreting compressed bytes as PCM.
-        return AudioFormat(
-            content_type=ContentType.UNKNOWN,
-            codec_type=ContentType.UNKNOWN,
-        )
+    def _stream_audio_format() -> AudioFormat:
+        """Return the format get_audio_stream yields, whatever the sender pushes."""
+        # MA records the codec it detects on the stream details and forces that decoder
+        # later on, so it must not change between a first play and a resumed one.
+        return AudioFormat(content_type=ContentType.FLAC, codec_type=ContentType.FLAC)
 
     @staticmethod
     def _source_id_for(inst: RendererInstance) -> str:
@@ -560,7 +558,7 @@ class DLNAReceiverProvider(PluginProvider):
                     item_id=source_id,
                     provider_domain=self.domain,
                     provider_instance=self.instance_id,
-                    audio_format=self._probe_audio_format(),
+                    audio_format=self._stream_audio_format(),
                 )
             },
             # Playback is initiated by the external DLNA sender through the
