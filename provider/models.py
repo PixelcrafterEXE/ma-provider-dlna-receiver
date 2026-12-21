@@ -25,5 +25,9 @@ class RendererInstance:
     stream_metadata: StreamMetadata | None = None
     play_start_time: float | None = None
     elapsed_offset: int = 0
+    # Set while paused by stopping the player (it has no native pause)
+    held: bool = False
+    # Seconds into the track at which the next stream starts
+    resume_position: int = 0
     metadata_dirty: bool = False
     last_metadata_push: float = 0.0

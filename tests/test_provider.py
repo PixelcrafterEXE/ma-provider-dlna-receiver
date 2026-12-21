@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import types
 import uuid
 from collections.abc import AsyncGenerator, Callable
@@ -23,12 +24,14 @@ from music_assistant_models.enums import (
     PlayerFeature,
     PlayerType,
     QueueOption,
+    SourceControl,
     StreamType,
 )
 from music_assistant_models.errors import (
     AudioError,
     MediaNotFoundError,
     MusicAssistantError,
+    PlayerCommandFailed,
     SetupFailedError,
 )
 from music_assistant_models.streamdetails import StreamMetadata
@@ -793,7 +796,7 @@ async def test_sender_pause_controls_supported_output_player() -> None:
         commands.append("play")
 
     output = types.SimpleNamespace(
-        supported_features={PlayerFeature.PAUSE}, pause=_pause, play=_play
+        supported_features={PlayerFeature.PAUSE}, stops_on_pause=False, pause=_pause, play=_play
     )
     prov.mass = cast(
         "Any",
@@ -812,27 +815,139 @@ async def test_sender_pause_controls_supported_output_player() -> None:
     assert inst.current_stream_url == "http://cp.local/track.flac"
 
 
-@pytest.mark.asyncio
-async def test_sender_pause_rejects_output_without_pause() -> None:
-    """Unsupported Pause leaves transport progress unchanged."""
+def _holding_provider() -> tuple[DLNAReceiverProvider, RendererInstance, list[str]]:
+    """Return a playing provider whose player has no native pause, plus its player calls."""
     inst = _make_instance("player_kitchen", "Kitchen", "http://cp.local/track.flac")
-    inst.play_start_time = 100.0
+    inst.play_start_time = time.time() - 30
     prov = _make_contract_provider(DLNAReceiverProvider, {"player_kitchen": inst})
     prov._claims["player_kitchen"] = ("player_kitchen", "session")
-    output = types.SimpleNamespace(supported_features=set())
+    calls: list[str] = []
+
+    async def _stop(_player_id: str) -> None:
+        calls.append("stop")
+
+    async def _play_media(*_args: object, **_kwargs: object) -> None:
+        calls.append("play_media")
+
+    output = types.SimpleNamespace(supported_features=set(), stops_on_pause=False)
     prov.mass = cast(
         "Any",
         _mass_stub(
             players=types.SimpleNamespace(
                 get_player=lambda _player_id: types.SimpleNamespace(
                     resolve_output_protocol=lambda: output
-                )
-            )
+                ),
+                cmd_stop=_stop,
+            ),
+            player_queues=types.SimpleNamespace(play_media=_play_media),
         ),
     )
+    prov._ensure_metadata_task = lambda: None  # type: ignore[method-assign]
+    return prov, inst, calls
 
-    assert await prov._on_pause(inst) is False
-    assert inst.play_start_time == 100.0
+
+async def test_pause_without_native_support_stops_and_keeps_position() -> None:
+    """The player is stopped, while the renderer state survives the stream teardown."""
+    prov, inst, calls = _holding_provider()
+
+    assert await prov._on_pause(inst) is True
+    assert await prov._on_pause(inst) is True
+    # what the renderer sets once the Pause action succeeded
+    await inst.renderer.set_transport_state(TRANSPORT_STATE_PAUSED)
+    await asyncio.sleep(0)
+    await prov.on_source_unselected("player_kitchen", "player_kitchen", "session")
+
+    assert calls == ["stop"]
+    assert inst.held is True
+    assert inst.resume_position == 30
+    assert inst.renderer.transport_state == TRANSPORT_STATE_PAUSED
+
+
+async def test_play_after_held_pause_starts_a_new_stream_at_the_position() -> None:
+    """Play restarts the source and reports progress from where it was paused."""
+    prov, inst, calls = _holding_provider()
+    await prov._on_pause(inst)
+    await asyncio.sleep(0)
+
+    assert await prov._on_play(inst, TRANSPORT_STATE_PAUSED) is True
+
+    assert calls == ["stop", "play_media"]
+    assert inst.held is False
+    assert inst.resume_position == 30
+    assert inst.elapsed_offset == 30
+
+
+async def test_immediate_play_cancels_the_pending_stop() -> None:
+    """A Play that arrives before the player was stopped is not undone by the stop."""
+    prov, inst, calls = _holding_provider()
+    await prov._on_pause(inst)
+
+    await prov._on_play(inst, TRANSPORT_STATE_PAUSED)
+    await asyncio.sleep(0)
+
+    assert calls == ["play_media"]
+
+
+async def test_stop_after_held_pause_forgets_the_position() -> None:
+    """Stop is accepted while held and resets the position."""
+    prov, inst, _calls = _holding_provider()
+    await prov._on_pause(inst)
+    await asyncio.sleep(0)
+    prov._claims.clear()
+
+    assert await prov._on_stop(inst) is True
+    assert inst.held is False
+    assert inst.resume_position == 0
+
+
+async def test_music_assistant_pause_and_restart_update_the_transport() -> None:
+    """Pause from MA reports PAUSED, and MA restarting the source reports PLAYING."""
+    prov, inst, _calls = _holding_provider()
+
+    await prov.on_source_control("player_kitchen", SourceControl.PAUSE)
+    assert inst.renderer.transport_state == TRANSPORT_STATE_PAUSED
+
+    await asyncio.sleep(0)
+    await prov.on_source_selected("player_kitchen", "player_kitchen", "player_kitchen", "new")
+    assert inst.renderer.transport_state == TRANSPORT_STATE_PLAYING
+    assert inst.held is False
+
+
+async def test_unsupported_source_control_is_refused() -> None:
+    """A command for an unknown source surfaces as a player command failure."""
+    prov, _inst, _calls = _holding_provider()
+
+    with pytest.raises(PlayerCommandFailed):
+        await prov.on_source_control("missing", SourceControl.PAUSE)
+
+
+@pytest.mark.parametrize("position", [0, 30])
+async def test_audio_stream_is_trimmed_only_when_resuming(
+    position: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed stream goes through ffmpeg with a trim filter; a fresh one does not."""
+    import provider.provider as provider_module  # noqa: PLC0415
+
+    prov, inst, _calls = _holding_provider()
+    inst.resume_position = position
+    seeks: list[object] = []
+
+    async def _fetch(*_args: object) -> Any:
+        yield b"source"
+
+    async def _ffmpeg(**kwargs: Any) -> Any:
+        seeks.append(kwargs["filter_params"])
+        async for chunk in kwargs["audio_input"]:
+            yield chunk
+
+    monkeypatch.setattr(prov, "_fetch_audio_stream", _fetch)
+    monkeypatch.setattr(provider_module, "get_ffmpeg_stream", _ffmpeg)
+    details = types.SimpleNamespace(item_id="player_kitchen")
+
+    chunks = [chunk async for chunk in prov.get_audio_stream(cast("Any", details))]
+
+    assert chunks == [b"source"]
+    assert seeks == ([["atrim=start=30", "asetpts=PTS-STARTPTS"]] if position else [])
 
 
 def test_on_play_is_idempotent_while_already_playing(provider_cls) -> None:  # type: ignore[no-untyped-def]

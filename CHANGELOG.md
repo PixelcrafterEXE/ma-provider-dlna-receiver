@@ -1,5 +1,11 @@
 # Changelog
 
+## [dev]
+
+### Fixed
+
+- Pause now works on players without native pause support: the player is stopped, the sender sees a paused transport, and Play continues at the paused position. Pause from Music Assistant behaves the same way instead of making the sender skip to the next track.
+
 ## [1.3.1] - 2026-12-14
 
 ### Added

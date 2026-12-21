@@ -120,5 +120,7 @@ def clear_playback(instance: RendererInstance) -> None:
     """Clear transient playback state for a renderer instance."""
     instance.play_start_time = None
     instance.elapsed_offset = 0
+    instance.held = False
+    instance.resume_position = 0
     instance.stream_metadata = None
     instance.metadata_dirty = False
